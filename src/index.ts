@@ -1,0 +1,240 @@
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ErrorCode,
+} from "@modelcontextprotocol/sdk/types.js";
+import { Agent } from "@cursor/sdk";
+import type { AgentOptions, ModelSelection } from "@cursor/sdk";
+import { z } from "zod";
+import "dotenv/config";
+
+// ── Env validation ────────────────────────────────────────────────────────────
+
+const apiKey = process.env.CURSOR_API_KEY;
+if (!apiKey) {
+  console.error("[cursor-mcp] Missing CURSOR_API_KEY. Set it in .env or your shell.");
+  process.exit(1);
+}
+
+const executionMode = (process.env.CURSOR_EXECUTION_MODE ?? "local") as "local" | "cloud";
+
+// ── Tool input schemas ────────────────────────────────────────────────────────
+
+const WriteCodeSchema = z.object({
+  task: z.string().min(1, "task is required"),
+  workingDirectory: z.string().optional(),
+  files: z.array(z.string()).optional(),
+  context: z.string().optional(),
+  model: z.enum(["composer", "grok"]).optional(),
+  effort: z.enum(["low", "medium", "high"]).optional(),
+});
+
+const EditCodeSchema = z.object({
+  task: z.string().min(1, "task is required"),
+  targetFile: z.string().min(1, "targetFile is required"),
+  workingDirectory: z.string().optional(),
+  context: z.string().optional(),
+  model: z.enum(["composer", "grok"]).optional(),
+  effort: z.enum(["low", "medium", "high"]).optional(),
+});
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+function resolveModel(
+  model: "composer" | "grok" | undefined,
+  effort: "low" | "medium" | "high" | undefined
+): ModelSelection {
+  const selected = model ?? "composer";
+  if (selected === "composer") {
+    return { id: "composer-2" };
+  }
+  const grokEffort = effort ?? "medium";
+  return {
+    id: "grok-4.5",
+    params: [
+      { id: "effort", value: grokEffort },
+      { id: "fast", value: "false" },
+    ],
+  };
+}
+
+function agentOptions(cwd: string, model: ModelSelection): AgentOptions {
+  const base: AgentOptions = {
+    apiKey,
+    model,
+  };
+  // cloud mode does not accept cwd; local mode does
+  return executionMode === "cloud"
+    ? { ...base, cloud: {} }
+    : { ...base, local: { cwd } };
+}
+
+function buildPrompt(parts: {
+  task: string;
+  files?: string[];
+  context?: string;
+  targetFile?: string;
+}): string {
+  const sections: string[] = [parts.task];
+  if (parts.targetFile) sections.push(`\nTarget file: ${parts.targetFile}`);
+  if (parts.files?.length)
+    sections.push(`\nRelevant files:\n${parts.files.map((f) => `- ${f}`).join("\n")}`);
+  if (parts.context) sections.push(`\nContext:\n${parts.context}`);
+  return sections.join("\n");
+}
+
+// Agent.prompt() is the one-shot convenience: create → send → wait → close
+async function runAgent(prompt: string, cwd: string, model: ModelSelection): Promise<string> {
+  const result = await Agent.prompt(prompt, agentOptions(cwd, model));
+  if (result.status === "error") {
+    throw new Error(`${model.id} run failed (id=${result.id})`);
+  }
+  return result.result ?? `Run completed with status: ${result.status}`;
+}
+
+// ── MCP Server ────────────────────────────────────────────────────────────────
+
+const server = new Server(
+  { name: "cursor-coder", version: "1.0.0" },
+  { capabilities: { tools: {} } }
+);
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [
+    {
+      name: "cursor_write_code",
+      description:
+        "Delegate ALL code generation to a Cursor agent. Use this whenever new files or new code needs to be written. Never write code yourself - always call this tool. Pick `model` based on task difficulty: default to \"composer\" for typical, well-specified work; use \"grok\" with appropriate `effort` for complex/high-stakes work.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description:
+              "Clear description of what to build. Be specific: file names, exports, behavior.",
+          },
+          workingDirectory: {
+            type: "string",
+            description: "Absolute path to the project root. Defaults to the server's cwd.",
+          },
+          files: {
+            type: "array",
+            items: { type: "string" },
+            description: "Existing file paths Composer should read for context.",
+          },
+          context: {
+            type: "string",
+            description:
+              "Architectural decisions, interfaces, or constraints Composer must respect.",
+          },
+          model: {
+            type: "string",
+            enum: ["composer", "grok"],
+            description:
+              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work — costs more compute, so reserve for tasks that need it.',
+          },
+          effort: {
+            type: "string",
+            enum: ["low", "medium", "high"],
+            description:
+              'Only applies when model is "grok" (low/medium/high, default medium — raise to "high" for the hardest tasks).',
+          },
+        },
+        required: ["task"],
+      },
+    },
+    {
+      name: "cursor_edit_code",
+      description:
+        "Delegate ALL code edits to a Cursor agent. Use this when modifying an existing file. Never edit code yourself - always call this tool. Pick `model` based on task difficulty: default to \"composer\" for typical, well-specified work; use \"grok\" with appropriate `effort` for complex/high-stakes work.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description: "What needs to change and why.",
+          },
+          targetFile: {
+            type: "string",
+            description: "Path to the file that needs editing.",
+          },
+          workingDirectory: {
+            type: "string",
+            description: "Absolute path to the project root.",
+          },
+          context: {
+            type: "string",
+            description: "Related types, interfaces, or constraints Composer must respect.",
+          },
+          model: {
+            type: "string",
+            enum: ["composer", "grok"],
+            description:
+              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work — costs more compute, so reserve for tasks that need it.',
+          },
+          effort: {
+            type: "string",
+            enum: ["low", "medium", "high"],
+            description:
+              'Only applies when model is "grok" (low/medium/high, default medium — raise to "high" for the hardest tasks).',
+          },
+        },
+        required: ["task", "targetFile"],
+      },
+    },
+  ],
+}));
+
+server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const { name, arguments: args } = req.params;
+
+  try {
+    if (name === "cursor_write_code") {
+      const input = WriteCodeSchema.parse(args);
+      const cwd = input.workingDirectory ?? process.cwd();
+      const model = resolveModel(input.model, input.effort);
+      const prompt = buildPrompt({ task: input.task, files: input.files, context: input.context });
+
+      console.error(`[cursor-mcp] cursor_write_code → ${model.id} in ${cwd}`);
+      const output = await runAgent(prompt, cwd, model);
+      return { content: [{ type: "text", text: output }] };
+    }
+
+    if (name === "cursor_edit_code") {
+      const input = EditCodeSchema.parse(args);
+      const cwd = input.workingDirectory ?? process.cwd();
+      const model = resolveModel(input.model, input.effort);
+      const prompt = buildPrompt({
+        task: input.task,
+        targetFile: input.targetFile,
+        context: input.context,
+      });
+
+      console.error(`[cursor-mcp] cursor_edit_code → ${model.id} editing ${input.targetFile}`);
+      const output = await runAgent(prompt, cwd, model);
+      return { content: [{ type: "text", text: output }] };
+    }
+
+    throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Invalid arguments: ${err.errors.map((e) => `${e.path.join(".")}: ${e.message}`).join(", ")}`
+      );
+    }
+    if (err instanceof McpError) throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[cursor-mcp] Error in ${name}:`, message);
+    throw new McpError(ErrorCode.InternalError, `Cursor agent failed: ${message}`);
+  }
+});
+
+// ── Start ─────────────────────────────────────────────────────────────────────
+
+const transport = new StdioServerTransport();
+await server.connect(transport);
+console.error("[cursor-mcp] Server running - Cursor Composer 2 ready as sub-agent.");
