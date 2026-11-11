@@ -8,7 +8,7 @@ import {
   ErrorCode,
 } from "@modelcontextprotocol/sdk/types.js";
 import { Agent } from "@cursor/sdk";
-import type { AgentOptions, ModelSelection } from "@cursor/sdk";
+import type { AgentOptions, ModelSelection, RunError } from "@cursor/sdk";
 import { z } from "zod";
 import "dotenv/config";
 
@@ -101,13 +101,81 @@ function buildPrompt(parts: {
   return sections.join("\n");
 }
 
-// Agent.prompt() is the one-shot convenience: create → send → wait → close
-async function runAgent(prompt: string, cwd: string, model: ModelSelection): Promise<string> {
-  const result = await Agent.prompt(prompt, agentOptions(cwd, model));
-  if (result.status === "error") {
-    throw new Error(`${model.id} run failed (id=${result.id})`);
+// The SDK reports "Premature close" when the HTTP/2 stream to Cursor's backend
+// drops right after the agent's final message; the turn is complete and edits
+// are on disk, only the FINISHED status was lost.
+const TEARDOWN_ERROR = /Premature close/i;
+
+function formatRunError(err: RunError | undefined): string {
+  if (!err) {
+    return "no error detail from the SDK";
   }
-  return result.result ?? `Run completed with status: ${result.status}`;
+  if (err.code) {
+    return `[${err.code}] ${err.message}`;
+  }
+  return err.message;
+}
+
+// Agent.create + send + stream + wait (instead of Agent.prompt) so we can see
+// the assistant text and the error detail.
+async function runAgent(prompt: string, cwd: string, model: ModelSelection): Promise<string> {
+  const agent = await Agent.create(agentOptions(cwd, model));
+  try {
+    const run = await agent.send(prompt);
+    let lastEvent: string | undefined;
+    let finalText = "";
+    let streamError: string | undefined;
+
+    try {
+      for await (const message of run.stream()) {
+        if (message.type === "assistant") {
+          if (lastEvent !== "assistant") {
+            finalText = "";
+          }
+          for (const block of message.message.content) {
+            if (block.type === "text") {
+              finalText += block.text;
+            }
+          }
+          lastEvent = "assistant";
+        } else if (
+          message.type === "tool_call" ||
+          message.type === "thinking" ||
+          message.type === "user" ||
+          message.type === "task"
+        ) {
+          lastEvent = message.type;
+        }
+      }
+    } catch (err) {
+      streamError = err instanceof Error ? err.message : String(err);
+    }
+
+    const result = await run.wait();
+    if (result.status === "error") {
+      let cause = formatRunError(result.error ?? run.error);
+      if (streamError) {
+        cause += ` (stream: ${streamError})`;
+      }
+      if (
+        TEARDOWN_ERROR.test(cause) &&
+        lastEvent === "assistant" &&
+        finalText.trim() !== ""
+      ) {
+        console.error(
+          `[cursor-mcp] ${model.id} run ${result.id} ended with "${cause}" after its final message; treating as completed`
+        );
+        return `${finalText}\n\n[cursor-mcp] Note: the run ended with "${cause}" right after the agent's final message (a known Cursor SDK stream teardown error). The turn completed and edits are on disk; verify them as usual.`;
+      }
+      throw new Error(
+        `${model.id} run failed (id=${result.id}): ${cause}` +
+          (lastEvent ? `; last event before failure: ${lastEvent}` : "")
+      );
+    }
+    return result.result ?? (finalText || `Run completed with status: ${result.status}`);
+  } finally {
+    agent.close();
+  }
 }
 
 // ── MCP Server ────────────────────────────────────────────────────────────────
