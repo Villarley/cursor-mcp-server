@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -17,6 +18,20 @@ const apiKey = process.env.CURSOR_API_KEY;
 if (!apiKey) {
   console.error("[cursor-mcp] Missing CURSOR_API_KEY. Set it in .env or your shell.");
   process.exit(1);
+}
+
+// The SDK's local runs need a ripgrep binary. It ships in the platform package
+// (@cursor/sdk-<platform>-<arch>); without this path, every local run that
+// touches a repo with a .gitignore ends with status "error".
+if (!process.env.CURSOR_RIPGREP_PATH) {
+  try {
+    const require = createRequire(import.meta.url);
+    process.env.CURSOR_RIPGREP_PATH = require.resolve(
+      `@cursor/sdk-${process.platform}-${process.arch}/bin/rg`
+    );
+  } catch {
+    console.error("[cursor-mcp] Could not locate the ripgrep binary. Set CURSOR_RIPGREP_PATH.");
+  }
 }
 
 const executionMode = (process.env.CURSOR_EXECUTION_MODE ?? "local") as "local" | "cloud";
@@ -134,13 +149,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["composer", "grok"],
             description:
-              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work — costs more compute, so reserve for tasks that need it.',
+              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
           },
           effort: {
             type: "string",
             enum: ["low", "medium", "high"],
             description:
-              'Only applies when model is "grok" (low/medium/high, default medium — raise to "high" for the hardest tasks).',
+              'Only applies when model is "grok" (low/medium/high, default medium - raise to "high" for the hardest tasks).',
           },
         },
         required: ["task"],
@@ -173,13 +188,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["composer", "grok"],
             description:
-              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work — costs more compute, so reserve for tasks that need it.',
+              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
           },
           effort: {
             type: "string",
             enum: ["low", "medium", "high"],
             description:
-              'Only applies when model is "grok" (low/medium/high, default medium — raise to "high" for the hardest tasks).',
+              'Only applies when model is "grok" (low/medium/high, default medium - raise to "high" for the hardest tasks).',
           },
         },
         required: ["task", "targetFile"],
