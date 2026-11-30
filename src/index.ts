@@ -36,6 +36,14 @@ if (!process.env.CURSOR_RIPGREP_PATH) {
 
 const executionMode = (process.env.CURSOR_EXECUTION_MODE ?? "local") as "local" | "cloud";
 
+// Model IDs come from Cursor.models.list(); override via env when Cursor retires one.
+const COMPOSER_MODEL_ID = process.env.CURSOR_COMPOSER_MODEL ?? "composer-2.5";
+const GROK_MODEL_ID = process.env.CURSOR_GROK_MODEL ?? "grok-4.7";
+
+type GrokEffort = "low" | "medium" | "high" | "xhigh";
+
+const USAGE_LIMIT_ERROR = /out of usage|usage limit|increase your limit/i;
+
 // ── Tool input schemas ────────────────────────────────────────────────────────
 
 const WriteCodeSchema = z.object({
@@ -44,7 +52,7 @@ const WriteCodeSchema = z.object({
   files: z.array(z.string()).optional(),
   context: z.string().optional(),
   model: z.enum(["composer", "grok"]).optional(),
-  effort: z.enum(["low", "medium", "high"]).optional(),
+  effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
 });
 
 const EditCodeSchema = z.object({
@@ -53,24 +61,27 @@ const EditCodeSchema = z.object({
   workingDirectory: z.string().optional(),
   context: z.string().optional(),
   model: z.enum(["composer", "grok"]).optional(),
-  effort: z.enum(["low", "medium", "high"]).optional(),
+  effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
 });
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function resolveModel(
   model: "composer" | "grok" | undefined,
-  effort: "low" | "medium" | "high" | undefined
+  effort: GrokEffort | undefined
 ): ModelSelection {
   const selected = model ?? "composer";
   if (selected === "composer") {
-    return { id: "composer-2" };
+    return {
+      id: COMPOSER_MODEL_ID,
+      params: [{ id: "fast", value: "false" }],
+    };
   }
   const grokEffort = effort ?? "medium";
   return {
-    id: "grok-4.5",
+    id: GROK_MODEL_ID,
     params: [
-      { id: "effort", value: grokEffort },
+      { id: "reasoning_effort", value: grokEffort },
       { id: "fast", value: "false" },
     ],
   };
@@ -167,10 +178,14 @@ async function runAgent(prompt: string, cwd: string, model: ModelSelection): Pro
         );
         return `${finalText}\n\n[cursor-mcp] Note: the run ended with "${cause}" right after the agent's final message (a known Cursor SDK stream teardown error). The turn completed and edits are on disk; verify them as usual.`;
       }
-      throw new Error(
+      let failureMessage =
         `${model.id} run failed (id=${result.id}): ${cause}` +
-          (lastEvent ? `; last event before failure: ${lastEvent}` : "")
-      );
+        (lastEvent ? `; last event before failure: ${lastEvent}` : "");
+      if (/retired/i.test(cause)) {
+        failureMessage +=
+          " (model retired by Cursor: set CURSOR_COMPOSER_MODEL / CURSOR_GROK_MODEL to a current id from Cursor.models.list())";
+      }
+      throw new Error(failureMessage);
     }
     return result.result ?? (finalText || `Run completed with status: ${result.status}`);
   } finally {
@@ -178,10 +193,33 @@ async function runAgent(prompt: string, cwd: string, model: ModelSelection): Pro
   }
 }
 
+async function runAgentWithUsageFallback(
+  prompt: string,
+  cwd: string,
+  model: ModelSelection,
+  requestedGrok: boolean
+): Promise<string> {
+  try {
+    return await runAgent(prompt, cwd, model);
+  } catch (err) {
+    if (!requestedGrok) {
+      throw err;
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    if (!USAGE_LIMIT_ERROR.test(message)) {
+      throw err;
+    }
+    console.error(`[cursor-mcp] Grok usage limit hit, retrying with ${COMPOSER_MODEL_ID}:`, message);
+    const composerModel = resolveModel("composer", undefined);
+    const output = await runAgent(prompt, cwd, composerModel);
+    return `[cursor-mcp] Grok hit its usage limit; this run used ${COMPOSER_MODEL_ID} instead.\n\n${output}`;
+  }
+}
+
 // ── MCP Server ────────────────────────────────────────────────────────────────
 
 const server = new Server(
-  { name: "cursor-coder", version: "1.0.0" },
+  { name: "cursor-coder", version: "1.1.0" },
   { capabilities: { tools: {} } }
 );
 
@@ -217,13 +255,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["composer", "grok"],
             description:
-              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
+              'Which Cursor agent runs the task: "composer" = Composer 2.5, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.7, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
           },
           effort: {
             type: "string",
-            enum: ["low", "medium", "high"],
+            enum: ["low", "medium", "high", "xhigh"],
             description:
-              'Only applies when model is "grok" (low/medium/high, default medium - raise to "high" for the hardest tasks).',
+              'Only applies when model is "grok" (low/medium/high/xhigh, default medium - raise to "high" or "xhigh" for the hardest tasks).',
           },
         },
         required: ["task"],
@@ -256,13 +294,13 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["composer", "grok"],
             description:
-              'Which Cursor agent runs the task: "composer" = Composer 2, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.5, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
+              'Which Cursor agent runs the task: "composer" = Composer 2.5, fast and reliable for well-specified, mechanical tasks; "grok" = Grok 4.7, more capable for complex reasoning, tricky refactors, or architecture-sensitive work - costs more compute, so reserve for tasks that need it.',
           },
           effort: {
             type: "string",
-            enum: ["low", "medium", "high"],
+            enum: ["low", "medium", "high", "xhigh"],
             description:
-              'Only applies when model is "grok" (low/medium/high, default medium - raise to "high" for the hardest tasks).',
+              'Only applies when model is "grok" (low/medium/high/xhigh, default medium - raise to "high" or "xhigh" for the hardest tasks).',
           },
         },
         required: ["task", "targetFile"],
@@ -279,10 +317,11 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const input = WriteCodeSchema.parse(args);
       const cwd = input.workingDirectory ?? process.cwd();
       const model = resolveModel(input.model, input.effort);
+      const requestedGrok = (input.model ?? "composer") === "grok";
       const prompt = buildPrompt({ task: input.task, files: input.files, context: input.context });
 
       console.error(`[cursor-mcp] cursor_write_code → ${model.id} in ${cwd}`);
-      const output = await runAgent(prompt, cwd, model);
+      const output = await runAgentWithUsageFallback(prompt, cwd, model, requestedGrok);
       return { content: [{ type: "text", text: output }] };
     }
 
@@ -290,6 +329,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       const input = EditCodeSchema.parse(args);
       const cwd = input.workingDirectory ?? process.cwd();
       const model = resolveModel(input.model, input.effort);
+      const requestedGrok = (input.model ?? "composer") === "grok";
       const prompt = buildPrompt({
         task: input.task,
         targetFile: input.targetFile,
@@ -297,7 +337,7 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       });
 
       console.error(`[cursor-mcp] cursor_edit_code → ${model.id} editing ${input.targetFile}`);
-      const output = await runAgent(prompt, cwd, model);
+      const output = await runAgentWithUsageFallback(prompt, cwd, model, requestedGrok);
       return { content: [{ type: "text", text: output }] };
     }
 
@@ -320,4 +360,6 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-console.error("[cursor-mcp] Server running - Cursor Composer 2 ready as sub-agent.");
+console.error(
+  `[cursor-mcp] Server running - ${COMPOSER_MODEL_ID} / ${GROK_MODEL_ID} ready as sub-agents.`
+);

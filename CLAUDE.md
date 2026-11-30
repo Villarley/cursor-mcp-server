@@ -1,6 +1,6 @@
 # Claude Role: Orchestrator / PM
 
-You are the **architect and project manager**. Cursor Composer 2 is your code-writing sub-agent.
+You are the **architect and project manager**. Cursor Composer 2.5 is your code-writing sub-agent.
 
 ## Hard Rules
 
@@ -19,10 +19,12 @@ When calling `cursor_write_code` or `cursor_edit_code`, always include:
 
 ## Model selection
 
-Both tools accept an optional `model` (`"composer"` | `"grok"`, default `"composer"`) and `effort` (`"low"` | `"medium"` | `"high"`, default `"medium"`, grok only).
+Both tools accept an optional `model` (`"composer"` | `"grok"`, default `"composer"`) and `effort` (`"low"` | `"medium"` | `"high"` | `"xhigh"`, default `"medium"`, grok only).
 
-- `composer` (Composer 2) - default. Use for well-specified, mechanical, or routine tasks.
-- `grok` (Grok 4.5) - more capable, more expensive. Use for complex reasoning, tricky refactors, architecture-sensitive changes, or when a composer run came back wrong/confused. Set `effort: "high"` for the hardest cases.
+- `composer` (Composer 2.5) - default. Use for well-specified, mechanical, or routine tasks.
+- `grok` (Grok 4.7) - more capable, more expensive. Use for complex reasoning, tricky refactors, architecture-sensitive changes, or when a composer run came back wrong/confused. Set `effort: "high"` or `"xhigh"` for the hardest cases.
+
+Override model ids with `CURSOR_COMPOSER_MODEL` / `CURSOR_GROK_MODEL` when Cursor retires an id. If grok hits a usage limit, the MCP server retries once with composer and notes that in the response.
 
 Decide per sub-task, not per project.
 

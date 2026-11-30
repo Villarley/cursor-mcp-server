@@ -1,6 +1,6 @@
 # cursor-mcp-server
 
-An MCP server that delegates all code writing to Cursor's Composer 2 (or Grok 4.5) agents. Built so that a PM/orchestrator model - Claude, in the setup this was built for - never writes code directly. It reads context, breaks work into scoped tasks, and calls out to Cursor's agent SDK to actually generate or edit files.
+An MCP server that delegates all code writing to Cursor's Composer 2.5 (or Grok 4.7) agents. Built so that a PM/orchestrator model - Claude, in the setup this was built for - never writes code directly. It reads context, breaks work into scoped tasks, and calls out to Cursor's agent SDK to actually generate or edit files.
 
 ## Why
 
@@ -25,7 +25,7 @@ Both tools accept:
 | `targetFile` | edit only | Path to the file being edited |
 | `context` | no | Architectural decisions, interfaces, or constraints to respect |
 | `model` | no | `"composer"` (default) or `"grok"` |
-| `effort` | no | `"low"` \| `"medium"` \| `"high"` - only applies when `model: "grok"` |
+| `effort` | no | `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` - only applies when `model: "grok"` |
 
 The server builds a single prompt from these fields and runs it against Cursor's agent (`local` mode executes on your machine in `workingDirectory`; `cloud` mode runs on Cursor's sandboxed VMs).
 
@@ -44,6 +44,12 @@ npm run build
 |---|---|---|
 | `CURSOR_API_KEY` | your Cursor API key | required |
 | `CURSOR_EXECUTION_MODE` | `local` \| `cloud` | `local` |
+| `CURSOR_COMPOSER_MODEL` | Cursor model id (see `Cursor.models.list()`) | `composer-2.5` |
+| `CURSOR_GROK_MODEL` | Cursor model id (see `Cursor.models.list()`) | `grok-4.7` |
+
+When Cursor retires a model id, set these env vars to a current id from `Cursor.models.list()` without changing code.
+
+If a **grok** run fails with an account usage-limit message, the server logs the error and **retries once** with the composer model, prefixing the response so you know the fallback happened. Other grok errors are not retried.
 
 ### Register with Claude Code / any MCP client
 
@@ -63,15 +69,15 @@ Add to your MCP client config (e.g. `.mcp.json` or `claude mcp add`):
 
 ## Model selection
 
-- **`composer`** (default) - Composer 2. Fast and reliable for well-specified, mechanical tasks: CRUD, scaffolding, small edits, following an already-clear pattern.
-- **`grok`** - Grok 4.5. More capable, more expensive. Reserve for complex reasoning, tricky refactors, architecture-sensitive changes, or when a Composer run came back wrong/confused. Use `effort: "high"` for the hardest cases.
+- **`composer`** (default) - Composer 2.5. Fast and reliable for well-specified, mechanical tasks: CRUD, scaffolding, small edits, following an already-clear pattern.
+- **`grok`** - Grok 4.7. More capable, more expensive. Reserve for complex reasoning, tricky refactors, architecture-sensitive changes, or when a Composer run came back wrong/confused. Use `effort: "high"` or `"xhigh"` for the hardest cases; default `effort` is `"medium"`.
 
 ## Orchestrator contract
 
 This server is meant to be paired with a system prompt / `CLAUDE.md` that hard-gates code generation through it:
 
 ```
-You are the architect and project manager. Cursor Composer 2 is your
+You are the architect and project manager. Cursor Composer 2.5 is your
 code-writing sub-agent.
 
 - NEVER write code yourself. No code blocks, no file edits.
